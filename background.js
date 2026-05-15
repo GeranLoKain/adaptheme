@@ -49,10 +49,8 @@ function buildTheme(dark, c) {
   }
 }
 
-// === НОВОЕ: скриншот + blur в background script ===
 async function getColorFromScreenshot(windowId) {
   try {
-    // Делаем скриншот активной вкладки в этом окне
     const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
     
     const img = new Image();
@@ -62,24 +60,21 @@ async function getColorFromScreenshot(windowId) {
       img.src = dataUrl;
     });
     
-    // Уменьшаем canvas для скорости — нам не нужно 1920x1080
     const canvas = document.createElement('canvas');
-    const size = 80; // достаточно для blur
+    const size = 80;
     canvas.width = size;
     canvas.height = size;
     const ctx = canvas.getContext('2d');
     
-    // Сильный блюр усреднит все детали в один тон
     ctx.filter = 'blur(30px)';
     ctx.drawImage(img, 0, 0, size, size);
     
-    // Читаем центр + 4 угла, усредняем (на случай если центр — белый попап)
     const samples = [
-      ctx.getImageData(40, 40, 1, 1).data,   // центр
-      ctx.getImageData(10, 10, 1, 1).data,   // верх-лево
-      ctx.getImageData(70, 10, 1, 1).data,   // верх-право
-      ctx.getImageData(10, 70, 1, 1).data,   // низ-лево
-      ctx.getImageData(70, 70, 1, 1).data,   // низ-право
+      ctx.getImageData(40, 40, 1, 1).data,
+      ctx.getImageData(10, 10, 1, 1).data,
+      ctx.getImageData(70, 10, 1, 1).data,
+      ctx.getImageData(10, 70, 1, 1).data,
+      ctx.getImageData(70, 70, 1, 1).data,
     ];
     
     let r = 0, g = 0, b = 0;
@@ -117,7 +112,7 @@ async function getTabColor(tabId) {
 }
 
 async function applyTheme(windowId, tabId, url) {
-  // Внутренние страницы: content script не работает, сразу скриншот
+  // Внутренние страницы — только скриншот
   if (isInternalPage(url)) {
     console.log('[AdaptiveTheme] Internal page, using screenshot');
     const color = await getColorFromScreenshot(windowId);
@@ -130,38 +125,25 @@ async function applyTheme(windowId, tabId, url) {
     return;
   }
 
-  // Пробуем быстрый DOM-метод
   const data = await getTabColor(tabId);
   
-  // Если DOM дал результат — используем его
-  if (data && data.color) {
-    // Но если цвет слишком белый, а сайт говорит что тёмный — доверяем скриншоту
-    const yiq = ((data.color.r * 299) + (data.color.g * 587) + (data.color.b * 114)) / 1000;
-    const isVeryLight = yiq > 240; // почти белый
-    
-    if (isVeryLight && data.dark === true) {
-      console.log('[AdaptiveTheme] DOM says white but dark=true, verifying with screenshot');
-      const screenshotColor = await getColorFromScreenshot(windowId);
-      if (screenshotColor) {
-        const screenshotDark = ((screenshotColor.r * 299) + (screenshotColor.g * 587) + (screenshotColor.b * 114)) / 1000 < 128;
-        await browser.theme.update(windowId, buildTheme(screenshotDark, screenshotColor));
-        return;
-      }
+  // === КЛЮЧЕВОЙ ФИКС ===
+  // Если content script вернул null цвет (не нашёл нейтральный фон),
+  // но сказал что сайт тёмный — делаем скриншот
+  if (!data || !data.color) {
+    console.log('[AdaptiveTheme] No DOM color, using screenshot');
+    const screenshotColor = await getColorFromScreenshot(windowId);
+    if (screenshotColor) {
+      const dark = ((screenshotColor.r * 299) + (screenshotColor.g * 587) + (screenshotColor.b * 114)) / 1000 < 128;
+      await browser.theme.update(windowId, buildTheme(dark, screenshotColor));
+    } else {
+      await applyFallbackTheme(windowId, data ? data.dark : false);
     }
-    
-    await browser.theme.update(windowId, buildTheme(data.dark, data.color));
     return;
   }
   
-  // DOM не дал цвета — fallback на скриншот
-  console.log('[AdaptiveTheme] No DOM color, using screenshot');
-  const screenshotColor = await getColorFromScreenshot(windowId);
-  if (screenshotColor) {
-    const dark = ((screenshotColor.r * 299) + (screenshotColor.g * 587) + (screenshotColor.b * 114)) / 1000 < 128;
-    await browser.theme.update(windowId, buildTheme(dark, screenshotColor));
-  } else {
-    await applyFallbackTheme(windowId, data ? data.dark : false);
-  }
+  // Есть цвет от DOM — используем
+  await browser.theme.update(windowId, buildTheme(data.dark, data.color));
 }
 
 browser.tabs.onActivated.addListener(async (activeInfo) => {
@@ -185,9 +167,8 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
   if (msg.type === 'PAGE_COLOR_CHANGED' && sender.tab) {
     const active = await browser.tabs.query({ windowId: sender.tab.windowId, active: true });
     if (active[0] && active[0].id === sender.tab.id) {
-      // Для сообщений от content script делаем то же самое: проверяем, не слишком ли белый цвет
-      const yiq = ((msg.color.r * 299) + (msg.color.g * 587) + (msg.color.b * 114)) / 1000;
-      if (yiq > 240 && msg.dark === true) {
+      if (!msg.color) {
+        // Content script не нашёл фон — скриншот
         const screenshotColor = await getColorFromScreenshot(sender.tab.windowId);
         if (screenshotColor) {
           const dark = ((screenshotColor.r * 299) + (screenshotColor.g * 587) + (screenshotColor.b * 114)) / 1000 < 128;

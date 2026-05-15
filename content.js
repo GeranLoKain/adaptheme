@@ -1,9 +1,12 @@
 (function() {
   'use strict';
-
+  
   let lastSent = null;
+  let debounceTimer = null;
+  let intervalId = null;
 
   function rgbToObj(rgb) {
+    if (!rgb) return null;
     const m = rgb.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
     return m ? { r: parseInt(m[1]), g: parseInt(m[2]), b: parseInt(m[3]) } : null;
   }
@@ -12,58 +15,102 @@
     return !rgb || rgb === 'rgba(0, 0, 0, 0)' || rgb === 'transparent';
   }
 
+  function isDeadObject(obj) {
+    try {
+      if (!obj) return true;
+      obj.nodeName;
+      return false;
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function isLikelyBackground(c) {
+    if (!c) return false;
+    const avg = (c.r + c.g + c.b) / 3;
+    const max = Math.max(c.r, c.g, c.b);
+    const min = Math.min(c.r, c.g, c.b);
+    
+    if (avg < 40 || avg > 240) return true;
+    if (max - min < 50) return true;
+    if (avg < 80 && max - min < 60) return true;
+    
+    return false;
+  }
+
   function getColorFromElement(el) {
-    if (!el) return null;
-    const bg = window.getComputedStyle(el).backgroundColor;
-    return isTransparent(bg) ? null : rgbToObj(bg);
+    if (isDeadObject(el)) return null;
+    try {
+      const bg = window.getComputedStyle(el).backgroundColor;
+      if (isTransparent(bg)) return null;
+      const color = rgbToObj(bg);
+      return isLikelyBackground(color) ? color : null;
+    } catch (e) {
+      return null;
+    }
   }
 
   function findPageColor() {
-    // 1. body
-    let color = getColorFromElement(document.body);
-    if (color) return { color, source: 'body' };
+    try {
+      if (isDeadObject(document.body)) return null;
+      
+      let color = getColorFromElement(document.body);
+      if (color) return { color, source: 'body' };
 
-    // 2. html
-    color = getColorFromElement(document.documentElement);
-    if (color) return { color, source: 'html' };
+      color = getColorFromElement(document.documentElement);
+      if (color) return { color, source: 'html' };
 
-    // 3. Крупные блоки с фоном (SPA часто фонят внутренний div)
-    const candidates = document.querySelectorAll(
-      'main, article, section, div, header, [class*="bg"], [class*="background"], [style*="background-color"]'
-    );
-    for (const c of candidates) {
-      const rect = c.getBoundingClientRect();
-      if (rect.width > window.innerWidth * 0.5 && rect.height > window.innerHeight * 0.3) {
-        color = getColorFromElement(c);
-        if (color) return { color, source: 'block' };
+      const roots = document.querySelectorAll('#app, #root, #__next, #__layout');
+      for (const r of roots) {
+        color = getColorFromElement(r);
+        if (color) return { color, source: 'root' };
       }
+
+      const candidates = document.querySelectorAll(
+        'main, article, section, div, header, aside, [class*="bg"], [class*="background"]'
+      );
+      for (const c of candidates) {
+        if (isDeadObject(c)) continue;
+        const rect = c.getBoundingClientRect();
+        if (rect.width > window.innerWidth * 0.4 && rect.height > window.innerHeight * 0.25) {
+          color = getColorFromElement(c);
+          if (color) return { color, source: 'block' };
+        }
+      }
+      
+      return null;
+    } catch (e) {
+      return null;
     }
-    return null;
   }
 
-  // Сайты вроде GitHub, 3x-ui, Reddit явно маркируют тему через классы/атрибуты
   function detectDarkModeFromAttributes() {
-    const root = document.documentElement;
-    const body = document.body;
-    
-    const indicators = [
-      root.classList.contains('dark'),
-      root.classList.contains('theme-dark'),
-      root.getAttribute('data-theme') === 'dark',
-      root.getAttribute('data-color-scheme') === 'dark',
-      root.getAttribute('data-bs-theme') === 'dark',
-      body.classList.contains('dark'),
-      body.classList.contains('theme-dark'),
-      body.getAttribute('data-theme') === 'dark',
-    ];
-    
-    if (indicators.some(Boolean)) return true;
-    
-    // Проверяем CSS color-scheme
-    const scheme = window.getComputedStyle(root).colorScheme;
-    if (scheme === 'dark') return true;
-    
-    return null; // неизвестно
+    try {
+      const root = document.documentElement;
+      const body = document.body;
+      if (isDeadObject(root) || isDeadObject(body)) return null;
+      
+      const indicators = [
+        root.classList.contains('dark'),
+        root.classList.contains('theme-dark'),
+        root.getAttribute('data-theme') === 'dark',
+        root.getAttribute('data-color-scheme') === 'dark',
+        root.getAttribute('data-bs-theme') === 'dark',
+        body.classList.contains('dark'),
+        body.classList.contains('theme-dark'),
+        body.getAttribute('data-theme') === 'dark',
+        body.getAttribute('data-bs-theme') === 'dark',
+      ];
+      
+      if (indicators.some(Boolean)) return true;
+      
+      const scheme = window.getComputedStyle(root).colorScheme;
+      if (scheme === 'dark') return true;
+      
+      return null;
+    } catch (e) {
+      return null;
+    }
   }
 
   function isDark(c) {
@@ -72,61 +119,111 @@
     return yiq < 128;
   }
 
+  function colorsEqual(a, b, tolerance = 15) {
+    if (!a || !b) return false;
+    return Math.abs(a.r - b.r) < tolerance &&
+           Math.abs(a.g - b.g) < tolerance &&
+           Math.abs(a.b - b.b) < tolerance;
+  }
+
   function sendColor() {
-    const result = findPageColor();
-    let color = result ? result.color : null;
-    let dark = isDark(color);
-    let forcedDark = detectDarkModeFromAttributes();
-    
-    // Если фон прозрачный (например, canvas-сайт), но сайт явно в dark mode
-    if (!color && forcedDark !== null) {
-      dark = forcedDark;
-      // Даём фиктивный цвет, чтобы background.js построил тему
-      color = dark ? { r: 30, g: 30, b: 30 } : { r: 250, g: 250, b: 250 };
-    }
-    
-    // Throttle: шлём только если изменилось
-    const payload = JSON.stringify({ r: color?.r, g: color?.g, b: color?.b, dark });
-    if (payload === lastSent) return;
-    lastSent = payload;
-    
-    console.log('[AdaptiveTheme] Detected:', color, 'Dark:', dark, 'Forced:', forcedDark);
-    browser.runtime.sendMessage({ type: 'PAGE_COLOR_CHANGED', color, dark });
-  }
-
-  // Первичная отправка
-  if (document.readyState === 'complete') {
-    sendColor();
-  } else {
-    window.addEventListener('load', () => {
-      sendColor();
-      setTimeout(sendColor, 1000); // safety net для SPA
-    });
-  }
-
-  // Следим за ВСЕМ деревом, не только body/html
-  const observer = new MutationObserver(() => sendColor());
-  observer.observe(document.documentElement, { 
-    attributes: true, 
-    attributeFilter: ['style', 'class', 'data-theme', 'data-color-scheme', 'data-bs-theme'],
-    subtree: true 
-  });
-
-  // Polling как fallback для SPA
-  setInterval(sendColor, 3000);
-
-  // Ответ на запросы от background
-  browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.type === 'GET_COLOR') {
+    try {
+      if (document.hidden || isDeadObject(document.body)) return;
+      
       const result = findPageColor();
       let color = result ? result.color : null;
-      let dark = isDark(color);
       let forcedDark = detectDarkModeFromAttributes();
-      if (!color && forcedDark !== null) {
+      let dark = false;
+      
+      if (color) {
+        dark = isDark(color);
+        if (forcedDark !== null && dark !== forcedDark) {
+          console.log('[AdaptiveTheme] Color contradicts forcedDark, discarding');
+          color = null;
+          dark = forcedDark;
+        }
+      } else if (forcedDark !== null) {
         dark = forcedDark;
-        color = dark ? { r: 30, g: 30, b: 30 } : { r: 250, g: 250, b: 250 };
       }
-      sendResponse({ color, dark });
+      
+      const payload = { r: color?.r, g: color?.g, b: color?.b, dark };
+      if (lastSent && colorsEqual(payload, lastSent) && payload.dark === lastSent.dark) return;
+      lastSent = payload;
+      
+      console.log('[AdaptiveTheme] Detected:', color, 'Dark:', dark, 'Forced:', forcedDark);
+      browser.runtime.sendMessage({ type: 'PAGE_COLOR_CHANGED', color, dark });
+    } catch (e) {}
+  }
+
+  function debouncedSend() {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(sendColor, 200);
+  }
+
+  function init() {
+    try {
+      if (document.readyState === 'complete') {
+        debouncedSend();
+      } else {
+        window.addEventListener('load', () => {
+          debouncedSend();
+          setTimeout(debouncedSend, 1000);
+        });
+      }
+    } catch (e) {}
+  }
+
+  // === КЛЮЧЕВОЙ ФИКС: childList: true ловит React/Vue перерендер ===
+  try {
+    const observer = new MutationObserver(() => debouncedSend());
+    observer.observe(document.documentElement, { 
+      attributes: true, 
+      attributeFilter: ['style', 'class', 'data-theme', 'data-color-scheme', 'data-bs-theme'],
+      childList: true,      // ← НОВОЕ: ловим замену элементов
+      subtree: true         // ← во всём дереве
+    });
+  } catch (e) {}
+
+  // === Fallback polling: чаще, чтобы быстрее подхватывать ===
+  intervalId = setInterval(() => {
+    try {
+      if (!document.hidden && !isDeadObject(document.body)) {
+        debouncedSend();
+      }
+    } catch (e) {
+      clearInterval(intervalId);
+    }
+  }, 500);  // ← было 3000, стало 500
+
+  window.addEventListener('beforeunload', () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (intervalId) clearInterval(intervalId);
+  });
+
+  browser.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.type === 'GET_COLOR') {
+      try {
+        const result = findPageColor();
+        let color = result ? result.color : null;
+        let dark = false;
+        let forcedDark = detectDarkModeFromAttributes();
+        
+        if (color) {
+          dark = isDark(color);
+          if (forcedDark !== null && dark !== forcedDark) {
+            color = null;
+            dark = forcedDark;
+          }
+        } else if (forcedDark !== null) {
+          dark = forcedDark;
+        }
+        
+        sendResponse({ color, dark });
+      } catch (e) {
+        sendResponse({ color: null, dark: false });
+      }
     }
   });
+
+  init();
 })();
